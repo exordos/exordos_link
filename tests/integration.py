@@ -15,6 +15,7 @@ import select
 import signal
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -133,13 +134,18 @@ def write_config(path, config):
     pending.replace(path)
 
 
-def start_proxy(stack, directory, binary, name, credentials, config):
+def start_proxy(stack, directory, binary, name, credentials, config, *, workload_api=False):
     path = directory / f"{name}.json"
     log = directory / f"{name}.log"
     write_config(path, config)
-    process = spawn(stack, log, binary, path,
-                    env={**os.environ, "EXORDOS_LINK_CREDENTIALS": str(credentials)})
-    addresses = [c["listen"] for c in config["listeners"]]
+    env = os.environ.copy()
+    if workload_api:
+        env.pop("EXORDOS_LINK_CREDENTIALS", None)
+        env["SPIFFE_ENDPOINT_SOCKET"] = f"unix://{credentials}"
+    else:
+        env["EXORDOS_LINK_CREDENTIALS"] = str(credentials)
+    process = spawn(stack, log, binary, path, env=env)
+    addresses = [c["listen"] for c in config.get("listeners", [config])]
     wait_for(f"{name} listeners", lambda: all(f" {addr}\n" in log.read_text()
                                              for addr in addresses), process)
     return process, path, log
@@ -443,8 +449,60 @@ def check_http(stack, directory, binary, identities):
     print("PASS: HTTP/1.1 XFCC, keepalive, upgrades and TCP-to-HTTP cutover")
 
 
+def check_legacy_listeners(stack, directory, binary, identities):
+    listen = address()
+    inbound = {
+        "role": "inbound",
+        "listen": endpoint(listen),
+        "targets": [endpoint(echo_server(stack, b"legacy\n"))],
+        "peer_ids": [CLIENT],
+        "max_connections": 8,
+        "connect_timeout_ms": 1000,
+    }
+    start_proxy(stack, directory, binary, "legacy-in", identities["first"], inbound)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.load_verify_locations(cafile=directory / "ca.crt")
+    context.load_cert_chain(identities["client"])
+    with context.wrap_socket(socket.create_connection(listen, timeout=2)) as peer:
+        assert peer.selected_alpn_protocol() is None
+        peer.sendall(b"ping\n")
+        with peer.makefile("rb") as reply:
+            assert reply.readline() == b"legacy\n", "Legacy wire included a readiness byte"
+
+    outbound_listen = address()
+    outbound = {
+        "role": "outbound",
+        "listen": endpoint(outbound_listen),
+        "targets": [endpoint(listen)],
+        "peer_ids": [BACKEND],
+        "connect_timeout_ms": 1000,
+    }
+    proxy = start_proxy(stack, directory, binary, "legacy-out", identities["client"], outbound)
+    assert request(outbound_listen) == b"legacy\n"
+    reload_proxy(proxy, {**outbound, "peer_ids": []})
+    assert request(outbound_listen) == b""
+    print("PASS: legacy configuration, wire protocol, and allowlist reload")
+
+    managed_listen = address()
+    managed = {**inbound, "listen": endpoint(managed_listen)}
+    del managed["max_connections"]
+    start_proxy(stack, directory, binary, "managed-no-alpn", identities["first"],
+                {"listeners": [managed]})
+    with context.wrap_socket(socket.create_connection(managed_listen, timeout=2)) as peer:
+        assert peer.recv(1) == b"", "Managed listener accepted a peer without ALPN"
+
+    managed_outbound_listen = address()
+    managed_outbound = {**outbound, "listen": endpoint(managed_outbound_listen)}
+    start_proxy(stack, directory, binary, "managed-to-legacy", identities["client"],
+                {"listeners": [managed_outbound]})
+    assert request(managed_outbound_listen) == b""
+    print("PASS: managed listeners require ALPN in both roles")
+
+
 def run(stack, directory, binary):
     identities = create_credentials(directory)
+    check_legacy_listeners(stack, directory, binary, identities)
     check_recovery_between_probes(stack, directory, binary, identities)
     check_managed_listeners(stack, directory, binary, identities)
     check_http(stack, directory, binary, identities)
@@ -452,7 +510,6 @@ def run(stack, directory, binary):
     for name, reply in (("first", b"one\n"), ("second", b"two\n")):
         config = {
             "role": "inbound",
-            "protocol": "tcp",
             "listen": endpoint(address()),
             "targets": [endpoint(echo_server(stack, reply))],
             "peer_ids": [CLIENT],

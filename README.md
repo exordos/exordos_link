@@ -1,18 +1,16 @@
 # Exordos Link
 
 Exordos Link is a Linux proxy for private service-to-service endpoints. It
-uses TLS 1.3 and X.509-SVIDs from a PEM file to authenticate both
-ends. Each listener has an exact allowlist of peer SPIFFE IDs. An outbound
-proxy selects a reachable replica and retries another replica when TCP connect
-or the client-side TLS handshake fails. Once the client handshake returns, the
-connection is pinned to that replica. A later TLS alert or relay failure
-closes the connection.
+uses TLS 1.3 and X.509-SVIDs to authenticate both ends. Each listener has an
+exact allowlist of peer SPIFFE IDs. An outbound proxy selects a reachable
+replica and can retry another during connection setup. Once it starts relaying
+application bytes, the connection stays with that replica.
 
 ## Why Link for this data path
 
 Link has a single Tokio I/O worker, a fixed copy buffer per direction, and
-a direct TCP forwarding path. It reads JSON policy and reloads the PEM
-credentials on SIGHUP. This fits direct private links where
+a direct TCP forwarding path. It reads JSON policy and supports PEM
+credentials or the SPIFFE Workload API. This fits direct private links where
 another component already owns service discovery and policy distribution.
 
 In our direct-veth comparison, both products ran as an outbound/inbound pair
@@ -53,21 +51,29 @@ sudo apt install ./exordos-link_*_"$(dpkg --print-architecture)".deb
 exordos-link --version
 ```
 
-Provision one PEM file containing the workload certificate, public CA bundle and
-private key, with the workload certificate first. Link reads
-`/var/lib/exordos/link/identity.pem` by default. Use
-`EXORDOS_LINK_CREDENTIALS` to specify a different path. Replace the complete
-file atomically and send `SIGHUP` to refresh credentials on live listeners.
+For PEM credentials, provision a file with the workload certificate first,
+then the public CA bundle and private key. Set `EXORDOS_LINK_CREDENTIALS` to
+choose the file. With neither credential environment variable set, Link reads
+`/var/lib/exordos/link/identity.pem`. Replace the complete file atomically and
+send `SIGHUP` to refresh credentials on live listeners.
 
 ```sh
 EXORDOS_LINK_CREDENTIALS=/path/to/identity.pem exordos-link examples/outbound.json
+```
+
+With `EXORDOS_LINK_CREDENTIALS` unset, setting `SPIFFE_ENDPOINT_SOCKET` selects
+the SPIFFE Workload API. Link watches the API for SVID and trust bundle updates.
+
+```sh
+SPIFFE_ENDPOINT_SOCKET=unix:///run/spire/agent.sock exordos-link examples/outbound.json
 ```
 
 Restrict access to outbound loopback listeners to trusted local processes.
 The receiving peer sees the Link workload identity for every local caller.
 
 Outbound listeners probe TCP reachability of each remote Link at startup and
-wait 60 seconds between probe rounds by default. Set `health_interval_ms` on
+wait 60 seconds between probe rounds by default (250 ms for single-listener
+configurations). Set `health_interval_ms` on
 the outbound listener to change the interval. Link tries reachable replicas
 first and falls back to replicas that failed a probe if needed. A deployment
 that publishes only ready application replicas must supply its own membership, for
@@ -99,12 +105,18 @@ TLS. If setup fails, the outbound proxy can try the next replica before
 forwarding application bytes. A scoped target binds the outgoing socket to
 the supplied source address. Guest routing needs to support that address.
 
-Set `protocol` on each inbound listener. `tcp` relays bytes. `http` handles
+Inbound listeners default to `protocol: tcp` for byte relay. `http` handles
 HTTP/1.x and HTTP/2 with a cleartext HTTP/2 preface, including gRPC. The
 receiving proxy replaces `X-Forwarded-Client-Cert` on each request with the
 authenticated caller's URI SAN and certificate fingerprint. Bind the
 application to a dedicated loopback port and restrict local access to the
 trusted proxy. WebSocket upgrades carry the header on the opening request.
+
+Single-listener files with top-level `role`, `listen`, `targets` and
+`peer_ids` use the 0.0.1 TCP wire protocol without ALPN or a readiness byte.
+Keep these files and the Workload API socket in place during a rolling upgrade
+from 0.0.1. Both peers must use the same wire protocol. Files with `listeners`
+use the managed protocol introduced in 0.0.2.
 
 Publish a complete replacement JSON file with an atomic rename and send
 `SIGHUP`. Link logs `configuration applied` on success. An invalid update
@@ -113,8 +125,9 @@ denies all peer IDs. An empty outbound `targets` list makes the route
 unavailable. These updates apply to new connections. Existing connections
 run until they close. Switching an application port to HTTP closes earlier
 TCP sessions to that address. Link adds and removes listeners on reload
-and retries unavailable bind addresses. Changes to the process connection
-limit require a restart.
+and retries unavailable bind addresses. Restart Link to change the connection
+limit, switch between configuration formats, or change a single listener's
+address or role.
 
 The inbound access log records verified peer IDs and reports duration and
 byte counts when a session ends. A bounded queue and a dedicated writer
@@ -132,11 +145,13 @@ Build on Linux with the pinned Rust toolchain, a C compiler, CMake, and Make.
 cargo build --locked --release
 python3 tests/integration.py target/release/exordos-link
 python3 tests/integration_grpc.py target/release/exordos-link
+python3 tests/integration_spire.py target/release/exordos-link /path/to/spire/bin
 bash packaging/build.sh target/release/exordos-link dist
 ```
 
 The integration test issues certificates with a disposable CA and exercises authentication, replica failover, live revocation,
 access logging, and HTTP header forwarding. The gRPC test requires `grpcio`.
+The Workload API test starts a disposable SPIRE server and agents.
 Packaging uses `dpkg-deb` and `dpkg-shlibdeps` from the
 Debian tools. GitHub Actions run the checks and package builds on both Linux
 architectures and publish artifacts when the tag matches the binary version.

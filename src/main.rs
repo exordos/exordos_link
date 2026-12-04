@@ -91,6 +91,31 @@ struct FileConfig {
     listeners: Vec<Config>,
     #[serde(default = "connections_default")]
     max_connections: usize,
+    #[serde(skip)]
+    legacy_listener: Option<(SocketAddr, Role)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SingleListener {
+    role: Role,
+    listen: SocketAddr,
+    targets: Vec<Target>,
+    peer_ids: Vec<String>,
+    #[serde(default = "buffer_default")]
+    buffer_bytes: usize,
+    #[serde(default = "connect_default")]
+    connect_timeout_ms: u64,
+    #[serde(default = "legacy_health_default")]
+    health_interval_ms: u64,
+    max_connections: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ConfigFile {
+    Managed(FileConfig),
+    Single(SingleListener),
 }
 
 fn buffer_default() -> usize {
@@ -98,6 +123,9 @@ fn buffer_default() -> usize {
 }
 fn health_default() -> u64 {
     60_000
+}
+fn legacy_health_default() -> u64 {
+    250
 }
 fn connect_default() -> u64 {
     200
@@ -107,9 +135,9 @@ fn connections_default() -> usize {
 }
 
 impl Config {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, legacy: bool) -> Result<()> {
         if self.listen.port() == 0
-            || self.listen.ip().is_unspecified()
+            || (!legacy && self.listen.ip().is_unspecified())
             || self.targets.iter().any(|target| {
                 let address = target.address();
                 address.port() == 0
@@ -122,7 +150,7 @@ impl Config {
             || !(1024..=262144).contains(&self.buffer_bytes)
             || !(1..=60000).contains(&self.connect_timeout_ms)
             || !(10..=60000).contains(&self.health_interval_ms)
-            || self.protocol.is_some() != (self.role == Role::Inbound)
+            || (self.role == Role::Outbound && self.protocol.is_some())
             || (self.role == Role::Outbound && !self.listen.ip().is_loopback())
             || (self.role == Role::Inbound
                 && (self.targets.len() != 1 || !self.targets[0].address().ip().is_loopback()))
@@ -135,11 +163,30 @@ impl Config {
 
 impl FileConfig {
     fn load(path: &Path) -> Result<Self> {
-        let config: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        let mut config = match serde_json::from_slice(&std::fs::read(path)?)? {
+            ConfigFile::Managed(config) => config,
+            ConfigFile::Single(listener) => Self {
+                listeners: vec![Config {
+                    role: listener.role,
+                    listen: listener.listen,
+                    targets: listener.targets,
+                    peer_ids: listener.peer_ids,
+                    protocol: None,
+                    buffer_bytes: listener.buffer_bytes,
+                    connect_timeout_ms: listener.connect_timeout_ms,
+                    health_interval_ms: listener.health_interval_ms,
+                }],
+                max_connections: listener.max_connections.unwrap_or_else(connections_default),
+                legacy_listener: Some((listener.listen, listener.role)),
+            },
+        };
         let mut addresses = std::collections::HashSet::new();
         let mut protocols = HashMap::new();
-        for listener in &config.listeners {
-            listener.validate()?;
+        for listener in &mut config.listeners {
+            listener.validate(config.legacy_listener.is_some())?;
+            if listener.role == Role::Inbound {
+                listener.protocol.get_or_insert(Protocol::Tcp);
+            }
             if !addresses.insert(listener.listen) {
                 return Err("duplicate listen address".into());
             }
@@ -169,13 +216,14 @@ struct Backend {
 
 struct State {
     config: Config,
+    legacy: bool,
     tls: Tls,
     backends: Vec<Backend>,
     next: AtomicUsize,
     valid: AtomicBool,
-    proxy_id: SpiffeId,
+    http_credentials: Option<Arc<tls::Credentials>>,
     allowed: Arc<BTreeSet<SpiffeId>>,
-    generation: [u8; 32],
+    generation: Option<[u8; 32]>,
     tcp_sessions: Option<Arc<CancellationToken>>,
 }
 
@@ -183,7 +231,8 @@ type TcpSessions = HashMap<SocketAddr, Weak<CancellationToken>>;
 
 fn make_state(
     config: Config,
-    credentials: &tls::Credentials,
+    legacy: bool,
+    credentials: &Arc<tls::Credentials>,
     access_log: &AccessLog,
     tcp_sessions: &mut TcpSessions,
 ) -> Result<State> {
@@ -196,13 +245,17 @@ fn make_state(
     );
     let tls = match config.role {
         Role::Inbound => {
-            let mut server = credentials.server()?;
-            server.alpn_protocols = vec![ENDPOINT_PROTOCOL.to_vec()];
+            let mut server = credentials.server(allowed.clone())?;
+            if !legacy {
+                server.alpn_protocols = vec![ENDPOINT_PROTOCOL.to_vec()];
+            }
             Tls::Server(Arc::new(server), access_log.clone())
         }
         Role::Outbound => {
             let mut client = credentials.client(allowed.clone())?;
-            client.alpn_protocols = vec![ENDPOINT_PROTOCOL.to_vec()];
+            if !legacy {
+                client.alpn_protocols = vec![ENDPOINT_PROTOCOL.to_vec()];
+            }
             Tls::Client(Arc::new(client))
         }
     };
@@ -223,15 +276,17 @@ fn make_state(
         tcp_sessions.insert(target, Arc::downgrade(&token));
         token
     });
+    let http_credentials = (config.protocol == Some(Protocol::Http)).then(|| credentials.clone());
     Ok(State {
         config,
+        legacy,
         tls,
         backends,
         next: AtomicUsize::new(0),
         valid: AtomicBool::new(true),
-        proxy_id: credentials.id.clone(),
+        http_credentials,
         allowed,
-        generation: credentials.generation,
+        generation: credentials.generation(),
         tcp_sessions,
     })
 }
@@ -268,7 +323,7 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                 .peer_certificates()
                 .and_then(|chain| chain.first())
                 .ok_or("authenticated connection missing peer certificate")?;
-            if encrypted.get_ref().1.alpn_protocol() != Some(ENDPOINT_PROTOCOL) {
+            if !state.legacy && encrypted.get_ref().1.alpn_protocol() != Some(ENDPOINT_PROTOCOL) {
                 return Err("endpoint protocol negotiation failed".into());
             }
             if !state.valid.load(Ordering::Acquire) {
@@ -284,19 +339,25 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                 listen: state.config.listen,
                 upstream: target.address(),
             });
-            let xfcc = (state.config.protocol == Some(Protocol::Http))
-                .then(|| http::peer_header(&state.proxy_id, &session.caller, peer_cert.as_ref()))
+            let xfcc = state
+                .http_credentials
+                .as_ref()
+                .map(|credentials| {
+                    http::peer_header(&credentials.id()?, &session.caller, peer_cert.as_ref())
+                })
                 .transpose()?;
             let (status, relayed) = match timeout(limit, dial(target)).await {
                 Ok(Ok(mut local)) => {
                     if !state.valid.load(Ordering::Acquire) {
                         return Err("listener configuration changed before forwarding".into());
                     }
-                    timeout(limit, async {
-                        encrypted.write_u8(UPSTREAM_READY).await?;
-                        encrypted.flush().await
-                    })
-                    .await??;
+                    if !state.legacy {
+                        timeout(limit, async {
+                            encrypted.write_u8(UPSTREAM_READY).await?;
+                            encrypted.flush().await
+                        })
+                        .await??;
+                    }
                     access_log.record(session.clone(), Event::Open).await;
                     let relayed = if let Some(header) = xfcc {
                         http::forward(encrypted, local, header, size).await
@@ -353,8 +414,9 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                 let connect = async {
                     let socket = dial(backend.target).await?;
                     let mut stream = connector.connect(server_name.clone(), socket).await?;
-                    if stream.get_ref().1.alpn_protocol() != Some(ENDPOINT_PROTOCOL)
-                        || stream.read_u8().await? != UPSTREAM_READY
+                    if !state.legacy
+                        && (stream.get_ref().1.alpn_protocol() != Some(ENDPOINT_PROTOCOL)
+                            || stream.read_u8().await? != UPSTREAM_READY)
                     {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -484,20 +546,21 @@ async fn accept(
 
 fn listener_states(
     config: FileConfig,
-    credential_path: &Path,
+    source: &tls::CredentialSource,
     access_log: &AccessLog,
     tcp_sessions: &mut TcpSessions,
 ) -> Result<HashMap<SocketAddr, Arc<State>>> {
     if config.listeners.is_empty() {
         return Ok(HashMap::new());
     }
-    let credentials = tls::Credentials::load(credential_path)?;
+    let credentials = Arc::new(source.load()?);
+    let legacy = config.legacy_listener.is_some();
     config
         .listeners
         .into_iter()
         .map(|config| {
             let address = config.listen;
-            let state = make_state(config, &credentials, access_log, tcp_sessions)?;
+            let state = make_state(config, legacy, &credentials, access_log, tcp_sessions)?;
             Ok((address, Arc::new(state)))
         })
         .collect()
@@ -558,6 +621,7 @@ async fn open_listeners(
 
 async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result<()> {
     let capacity = config.max_connections;
+    let legacy_listener = config.legacy_listener;
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites =
         vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256];
@@ -565,12 +629,10 @@ async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result
     provider
         .install_default()
         .map_err(|_| "failed to set TLS crypto provider")?;
-    let credential_path = std::env::var_os("EXORDOS_LINK_CREDENTIALS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/exordos/link/identity.pem"));
+    let source = tls::CredentialSource::from_env().await?;
     let mut tcp_sessions = TcpSessions::new();
-    let mut wanted = listener_states(config, &credential_path, &access_log, &mut tcp_sessions)?;
-    // The FD reserve covers bounded health probes and other runtime descriptors.
+    let mut wanted = listener_states(config, &source, &access_log, &mut tcp_sessions)?;
+    // The FD reserve covers the Workload API, probes and runtime descriptors.
     let descriptor_limit = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
     let descriptor_budget = descriptor_limit.saturating_sub(64);
     if descriptor_budget < 3 {
@@ -607,10 +669,10 @@ async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result
             }
             _ = reload.recv() => {
                 let new = FileConfig::load(&path).and_then(|config| {
-                    if config.max_connections != capacity {
-                        return Err("changing capacity requires restart".into());
+                    if config.max_connections != capacity || config.legacy_listener != legacy_listener {
+                        return Err("changing configuration format, legacy listener or capacity requires restart".into());
                     }
-                    listener_states(config, &credential_path, &access_log, &mut tcp_sessions)
+                    listener_states(config, &source, &access_log, &mut tcp_sessions)
                 });
                 match new {
                     Ok(new) => {
