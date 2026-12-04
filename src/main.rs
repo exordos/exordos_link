@@ -9,12 +9,13 @@ use rustix::net::sockopt;
 use rustix::process::{Resource, getrlimit};
 use serde::Deserialize;
 use spiffe::{SpiffeId, cert::spiffe_id_from_der};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -32,6 +33,10 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const USAGE: &str = "Usage: exordos-link CONFIG.json\n       exordos-link --version";
 const ENDPOINT_PROTOCOL: &[u8] = b"exordos-endpoint/1";
 const UPSTREAM_READY: u8 = 1;
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const SHUTDOWN_DRAIN_LIMIT: Duration = Duration::from_millis(250);
+const LOG_FLUSH_LIMIT: Duration = Duration::from_secs(2);
+const CAPACITY_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -47,7 +52,7 @@ enum Protocol {
     Http,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Config {
     role: Role,
@@ -63,14 +68,14 @@ struct Config {
     health_interval_ms: u64,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(untagged)]
 enum Target {
     Address(SocketAddr),
     Scoped(ScopedTarget),
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct ScopedTarget {
     address: SocketAddr,
@@ -86,7 +91,7 @@ impl Target {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     listeners: Vec<Config>,
@@ -112,11 +117,13 @@ struct SingleListener {
     max_connections: Option<usize>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ConfigFile {
-    Managed(FileConfig),
-    Single(SingleListener),
+fn is_unspecified_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+        }
+    }
 }
 
 fn buffer_default() -> usize {
@@ -137,36 +144,79 @@ fn connections_default() -> usize {
 
 impl Config {
     fn validate(&self, legacy: bool) -> Result<()> {
-        if self.listen.port() == 0
-            || (!legacy && self.listen.ip().is_unspecified())
-            || self.targets.iter().any(|target| {
-                let address = target.address();
-                address.port() == 0
-                    || address.ip().is_unspecified()
-                    || matches!(target, Target::Scoped(scoped)
-                        if self.role != Role::Outbound
-                            || scoped.source.is_unspecified()
-                            || scoped.source.is_ipv4() != address.is_ipv4())
-            })
-            || !(1024..=262144).contains(&self.buffer_bytes)
-            || !(1..=60000).contains(&self.connect_timeout_ms)
-            || !(10..=60000).contains(&self.health_interval_ms)
-            || (self.role == Role::Outbound && self.protocol.is_some())
-            || (self.role == Role::Outbound && !self.listen.ip().is_loopback())
-            || (self.role == Role::Inbound
-                && (self.targets.len() != 1 || !self.targets[0].address().ip().is_loopback()))
-        {
-            return Err("invalid or unsafe proxy configuration".into());
+        if self.listen.port() == 0 {
+            return Err("listen port must be non-zero".into());
+        }
+        if !legacy && is_unspecified_ip(self.listen.ip()) {
+            return Err("managed listener cannot bind to an unspecified address".into());
+        }
+        if !(1024..=262144).contains(&self.buffer_bytes) {
+            return Err("buffer_bytes must be between 1024 and 262144".into());
+        }
+        if !(1..=60000).contains(&self.connect_timeout_ms) {
+            return Err("connect_timeout_ms must be between 1 and 60000".into());
+        }
+        if !(10..=60000).contains(&self.health_interval_ms) {
+            return Err("health_interval_ms must be between 10 and 60000".into());
+        }
+        match self.role {
+            Role::Outbound => {
+                if self.protocol.is_some() {
+                    return Err("outbound listener cannot set protocol".into());
+                }
+                if !self.listen.ip().is_loopback() {
+                    return Err("outbound listener must bind to loopback".into());
+                }
+            }
+            Role::Inbound => {
+                if self.targets.len() != 1 || !self.targets[0].address().ip().is_loopback() {
+                    return Err("inbound listener must have exactly one loopback target".into());
+                }
+            }
+        }
+        let mut seen_targets = HashSet::new();
+        for target in &self.targets {
+            let address = target.address();
+            if address.port() == 0 || is_unspecified_ip(address.ip()) {
+                return Err("target address must have a specific IP and non-zero port".into());
+            }
+            if self.role == Role::Outbound && address == self.listen {
+                return Err("outbound target cannot match listen address".into());
+            }
+            if let Target::Scoped(scoped) = target {
+                if self.role != Role::Outbound {
+                    return Err("scoped target is only valid for outbound listeners".into());
+                }
+                if is_unspecified_ip(scoped.source) || scoped.source.is_ipv4() != address.is_ipv4()
+                {
+                    return Err("scoped target source must be a specific matching-family IP".into());
+                }
+            }
+            if !seen_targets.insert((
+                address,
+                match target {
+                    Target::Address(_) => None,
+                    Target::Scoped(scoped) => Some(scoped.source),
+                },
+            )) {
+                return Err("duplicate target entry".into());
+            }
         }
         Ok(())
     }
 }
 
 impl FileConfig {
-    fn load(path: &Path) -> Result<Self> {
-        let mut config = match serde_json::from_slice(&std::fs::read(path)?)? {
-            ConfigFile::Managed(config) => config,
-            ConfigFile::Single(listener) => Self {
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let has_listeners = value
+            .as_object()
+            .is_some_and(|map| map.contains_key("listeners"));
+        let mut config = if has_listeners {
+            serde_json::from_value::<Self>(value)?
+        } else {
+            let listener: SingleListener = serde_json::from_value(value)?;
+            Self {
                 listeners: vec![Config {
                     role: listener.role,
                     listen: listener.listen,
@@ -179,9 +229,9 @@ impl FileConfig {
                 }],
                 max_connections: listener.max_connections.unwrap_or_else(connections_default),
                 legacy_listener: Some((listener.listen, listener.role)),
-            },
+            }
         };
-        let mut addresses = std::collections::HashSet::new();
+        let mut addresses = HashSet::new();
         let mut protocols = HashMap::new();
         for listener in &mut config.listeners {
             listener.validate(config.legacy_listener.is_some())?;
@@ -202,6 +252,18 @@ impl FileConfig {
             return Err("invalid connection limit".into());
         }
         Ok(config)
+    }
+
+    fn load(path: &Path) -> Result<Self> {
+        let metadata = std::fs::metadata(path)?;
+        if metadata.len() > MAX_CONFIG_BYTES {
+            return Err("configuration file exceeds size limit".into());
+        }
+        let bytes = std::fs::read(path)?;
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            return Err("configuration file exceeds size limit".into());
+        }
+        Self::from_bytes(&bytes)
     }
 }
 
@@ -357,7 +419,11 @@ async fn dial(target: Target) -> io::Result<TcpStream> {
     Ok(socket)
 }
 
-async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
+async fn serve(
+    mut incoming: TcpStream,
+    state: Arc<State>,
+    shutdown: CancellationToken,
+) -> Result<()> {
     configure_socket(&incoming)?;
     let limit = Duration::from_millis(state.config.connect_timeout_ms);
     let size = state.config.buffer_bytes;
@@ -396,6 +462,10 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                 })
                 .transpose()?;
             let tcp_sessions = state.tcp_sessions.clone();
+            // Reserve a log slot before opening the upstream socket so a full log
+            // queue never pins idle connections to the local application.
+            let open_permit = access_log.reserve().await;
+            let mut end_permit = None;
             let (status, relayed) = match timeout(limit, dial(target)).await {
                 Ok(Ok(mut local)) => {
                     if !state.valid.load(Ordering::Acquire) {
@@ -411,20 +481,31 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                         })
                         .await??;
                     }
-                    access_log.record(session.clone(), Event::Open).await;
+                    if let Some(permit) = open_permit {
+                        permit.send(session.clone(), Event::Open);
+                    }
                     let relayed = if let Some(header) = xfcc {
-                        http::forward(encrypted, local, header, size).await
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => Ok(None),
+                            result = http::forward(encrypted, local, header, size) => result,
+                        }
                     } else {
                         let copy =
                             copy_bidirectional_with_sizes(&mut encrypted, &mut local, size, size);
                         if let Some(sessions) = &tcp_sessions {
                             tokio::select! {
                                 biased;
+                                _ = shutdown.cancelled() => Ok(None),
                                 _ = sessions.cancelled() => Ok(None),
                                 result = copy => result.map(Some).map_err(Into::into),
                             }
                         } else {
-                            copy.await.map(Some).map_err(Into::into)
+                            tokio::select! {
+                                biased;
+                                _ = shutdown.cancelled() => Ok(None),
+                                result = copy => result.map(Some).map_err(Into::into),
+                            }
                         }
                     };
                     let status = if relayed.is_ok() { "ok" } else { "relay_error" };
@@ -432,23 +513,25 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                 }
                 Ok(Err(error)) => {
                     drop(state);
+                    end_permit = open_permit;
                     ("upstream_error", Err(error.into()))
                 }
                 Err(error) => {
                     drop(state);
+                    end_permit = open_permit;
                     ("upstream_error", Err(error.into()))
                 }
             };
-            access_log
-                .record(
-                    session,
-                    Event::End {
-                        status,
-                        bytes: relayed.as_ref().ok().copied().flatten(),
-                        duration_ms: started.elapsed().as_millis(),
-                    },
-                )
-                .await;
+            let end_event = Event::End {
+                status,
+                bytes: relayed.as_ref().ok().copied().flatten(),
+                duration_ms: started.elapsed().as_millis(),
+            };
+            if let Some(permit) = end_permit {
+                permit.send(session, end_event);
+            } else {
+                access_log.record(session, end_event).await;
+            }
             relayed?;
         }
         Tls::Client(config) => {
@@ -517,7 +600,13 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                 return Err("listener configuration changed before forwarding".into());
             }
             drop(state);
-            copy_bidirectional_with_sizes(&mut incoming, &mut encrypted, size, size).await?;
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {}
+                result = copy_bidirectional_with_sizes(&mut incoming, &mut encrypted, size, size) => {
+                    result?;
+                }
+            }
         }
     }
     Ok(())
@@ -551,11 +640,25 @@ async fn health(state: Arc<ArcSwap<State>>, probes: Arc<Semaphore>, wakeup: Arc<
     }
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    match run_cli() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("exordos-link: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let arg = args.next().ok_or(USAGE)?;
+    let Some(arg) = args.next() else {
+        eprintln!("{USAGE}");
+        return Err("missing configuration file".into());
+    };
     if args.next().is_some() {
-        return Err(USAGE.into());
+        eprintln!("{USAGE}");
+        return Err("too many arguments".into());
     }
     match arg.as_os_str() {
         arg if arg == OsStr::new("--help") || arg == OsStr::new("-h") => {
@@ -576,7 +679,7 @@ fn main() -> Result<()> {
     let (access_log, writer) = AccessLog::start()?;
     let result = runtime.block_on(run(path, config, access_log));
     drop(runtime);
-    writer.join().map_err(|_| "access log writer panicked")?;
+    writer.finish(LOG_FLUSH_LIMIT)?;
     result
 }
 
@@ -599,7 +702,9 @@ async fn accept(
     capacity: Arc<Semaphore>,
     sockets: Arc<Semaphore>,
     access_log: AccessLog,
+    shutdown: CancellationToken,
 ) {
+    let mut last_limit_log: Option<Instant> = None;
     loop {
         let (socket, _) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -610,16 +715,26 @@ async fn accept(
             }
         };
         let Ok(permit) = capacity.clone().try_acquire_owned() else {
+            if last_limit_log.is_none_or(|at| at.elapsed() >= CAPACITY_LOG_INTERVAL) {
+                access_log.diagnostic("connection dropped: max_connections limit reached".into());
+                last_limit_log = Some(Instant::now());
+            }
             continue;
         };
         let Ok(descriptors) = sockets.clone().try_acquire_many_owned(2) else {
+            if last_limit_log.is_none_or(|at| at.elapsed() >= CAPACITY_LOG_INTERVAL) {
+                access_log
+                    .diagnostic("connection dropped: file descriptor budget exhausted".into());
+                last_limit_log = Some(Instant::now());
+            }
             continue;
         };
         let current = state.load_full();
+        let shutdown = shutdown.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _descriptors = descriptors;
-            let _ = serve(socket, current).await;
+            let _ = serve(socket, current, shutdown).await;
         });
     }
 }
@@ -661,6 +776,7 @@ async fn open_listeners(
     sockets: &Arc<Semaphore>,
     probes: &Arc<Semaphore>,
     access_log: &AccessLog,
+    shutdown: &CancellationToken,
 ) {
     running.retain(|address, listener| {
         wanted
@@ -708,6 +824,7 @@ async fn open_listeners(
         let limit = limit.clone();
         let sockets = sockets.clone();
         let log = access_log.clone();
+        let shutdown = shutdown.clone();
         let (probe_wakeup, task) = if desired.config.role == Role::Outbound {
             let health_state = state.clone();
             let probes = probes.clone();
@@ -716,7 +833,7 @@ async fn open_listeners(
             let task = tokio::spawn(async move {
                 let _descriptor = descriptor;
                 tokio::select! {
-                    _ = accept(socket, accept_state, limit, sockets.clone(), log) => {}
+                    _ = accept(socket, accept_state, limit, sockets.clone(), log, shutdown) => {}
                     _ = health(health_state, probes, health_wakeup) => {}
                 }
             });
@@ -724,7 +841,7 @@ async fn open_listeners(
         } else {
             let task = tokio::spawn(async move {
                 let _descriptor = descriptor;
-                accept(socket, accept_state, limit, sockets.clone(), log).await;
+                accept(socket, accept_state, limit, sockets.clone(), log, shutdown).await;
             });
             (None, task)
         };
@@ -771,6 +888,7 @@ async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result
     ));
     let capacity_limit = Arc::new(Semaphore::new(capacity));
     let probes = Arc::new(Semaphore::new(16));
+    let shutdown = CancellationToken::new();
     let mut reload = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -782,6 +900,7 @@ async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result
         &sockets,
         &probes,
         &access_log,
+        &shutdown,
     )
     .await;
     let mut retry = tokio::time::interval(Duration::from_secs(1));
@@ -791,7 +910,7 @@ async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result
         tokio::select! {
             _ = retry.tick(), if running.len() != wanted.len() => {
                 open_listeners(
-                    &mut running, &wanted, &capacity_limit, &sockets, &probes, &access_log,
+                    &mut running, &wanted, &capacity_limit, &sockets, &probes, &access_log, &shutdown,
                 ).await;
                 if running.len() == wanted.len() {
                     access_log.diagnostic("configuration applied".into());
@@ -817,7 +936,7 @@ async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result
                         tcp_sessions.retain(|_, token| token.strong_count() > 0);
                         wanted = new;
                         open_listeners(
-                            &mut running, &wanted, &capacity_limit, &sockets, &probes, &access_log,
+                            &mut running, &wanted, &capacity_limit, &sockets, &probes, &access_log, &shutdown,
                         ).await;
                         retry.reset();
                         let status = if running.len() == wanted.len() {
@@ -830,8 +949,88 @@ async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result
                     Err(error) => access_log.diagnostic(format!("configuration rejected: {error}")),
                 }
             }
-            _ = terminate.recv() => return Ok(()),
-            _ = interrupt.recv() => return Ok(()),
+            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break,
+        }
+    }
+    running.clear();
+    shutdown.cancel();
+    let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_LIMIT;
+    while capacity_limit.available_permits() < capacity && Instant::now() < drain_deadline {
+        sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_managed_and_legacy_configs_with_clear_errors() {
+        let managed = br#"{
+            "max_connections": 128,
+            "listeners": [{
+                "role": "inbound",
+                "listen": "10.0.0.1:15432",
+                "targets": ["127.0.0.1:5432"],
+                "peer_ids": ["spiffe://example.test/api"]
+            }]
+        }"#;
+        let cfg = FileConfig::from_bytes(managed).unwrap();
+        assert_eq!(cfg.max_connections, 128);
+        assert!(cfg.legacy_listener.is_none());
+        assert_eq!(cfg.listeners[0].protocol, Some(Protocol::Tcp));
+
+        let legacy = br#"{
+            "role": "inbound",
+            "listen": "0.0.0.0:15432",
+            "targets": ["127.0.0.1:5432"],
+            "peer_ids": ["spiffe://example.test/api"]
+        }"#;
+        let cfg = FileConfig::from_bytes(legacy).unwrap();
+        assert!(cfg.legacy_listener.is_some());
+        assert_eq!(cfg.listeners[0].health_interval_ms, 250);
+
+        let bad_field = br#"{"listeners": [{"role": "inbound", "unknown": 1}]}"#;
+        let err = FileConfig::from_bytes(bad_field).unwrap_err().to_string();
+        assert!(err.contains("unknown"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validates_config_safety_invariants() {
+        let cases = [
+            (
+                br#"{"listeners": [{"role": "outbound", "listen": "10.0.0.1:15432", "targets": ["10.0.0.2:15432"], "peer_ids": []}]}"#.as_slice(),
+                "loopback",
+            ),
+            (
+                br#"{"listeners": [{"role": "outbound", "listen": "127.0.0.1:15432", "targets": ["127.0.0.1:15432"], "peer_ids": []}]}"#.as_slice(),
+                "listen address",
+            ),
+            (
+                br#"{"listeners": [{"role": "outbound", "listen": "127.0.0.1:15432", "targets": ["10.0.0.2:15432", "10.0.0.2:15432"], "peer_ids": []}]}"#.as_slice(),
+                "duplicate target",
+            ),
+            (
+                br#"{"listeners": [{"role": "outbound", "listen": "127.0.0.1:15432", "targets": ["[::ffff:0.0.0.0]:15432"], "peer_ids": []}]}"#.as_slice(),
+                "specific IP",
+            ),
+            (
+                br#"{"listeners": [{"role": "inbound", "listen": "0.0.0.0:15432", "targets": ["127.0.0.1:5432"], "peer_ids": []}]}"#.as_slice(),
+                "unspecified",
+            ),
+            (
+                br#"{"listeners": [{"role": "inbound", "listen": "10.0.0.1:15432", "targets": ["10.0.0.2:5432"], "peer_ids": []}]}"#.as_slice(),
+                "loopback target",
+            ),
+        ];
+        for (raw, expected) in cases {
+            let err = FileConfig::from_bytes(raw).unwrap_err().to_string();
+            assert!(
+                err.contains(expected),
+                "expected error containing {expected:?}, got {err:?}"
+            );
         }
     }
 }

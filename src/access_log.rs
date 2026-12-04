@@ -2,12 +2,12 @@
 use spiffe::SpiffeId;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use time::macros::format_description;
-use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::mpsc::{self, OwnedPermit, Receiver, Sender};
 
 const QUEUE_CAPACITY: usize = 4096;
 const BATCH_BYTES: usize = 32 * 1024;
@@ -92,13 +92,64 @@ impl Record {
 #[derive(Clone)]
 pub struct AccessLog(Sender<Record>);
 
+pub struct LogPermit(OwnedPermit<Record>);
+
+impl LogPermit {
+    pub fn send(self, session: Arc<Session>, event: Event) {
+        self.0.send(Record::Session(SessionRecord {
+            session,
+            event,
+            timestamp: OffsetDateTime::now_utc(),
+        }));
+    }
+}
+
+pub struct LogWriter {
+    handle: JoinHandle<()>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl LogWriter {
+    pub fn finish(self, limit: Duration) -> Result<(), &'static str> {
+        let (lock, condvar) = &*self.done;
+        let deadline = Instant::now() + limit;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                // stderr is blocked; avoid hanging process exit indefinitely.
+                return Ok(());
+            };
+            let (guard, wait_result) = condvar
+                .wait_timeout(finished, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            finished = guard;
+            if wait_result.timed_out() && !*finished {
+                return Ok(());
+            }
+        }
+        drop(finished);
+        self.handle.join().map_err(|_| "access log writer panicked")
+    }
+}
+
 impl AccessLog {
-    pub fn start() -> io::Result<(Self, JoinHandle<()>)> {
+    pub fn start() -> io::Result<(Self, LogWriter)> {
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
-        let writer = thread::Builder::new()
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let writer_done = done.clone();
+        let handle = thread::Builder::new()
             .name("access-log".into())
-            .spawn(move || write_batches(receiver))?;
-        Ok((Self(sender), writer))
+            .spawn(move || {
+                write_batches(receiver);
+                let (lock, condvar) = &*writer_done;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                condvar.notify_all();
+            })?;
+        Ok((Self(sender), LogWriter { handle, done }))
+    }
+
+    pub async fn reserve(&self) -> Option<LogPermit> {
+        self.0.clone().reserve_owned().await.ok().map(LogPermit)
     }
 
     pub async fn record(&self, session: Arc<Session>, event: Event) {
