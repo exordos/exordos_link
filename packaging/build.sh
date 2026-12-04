@@ -22,7 +22,11 @@ install -Dm755 "$binary" "$work/$name/exordos-link"
 install -Dm644 README.md "$work/$name/README.md"
 install -Dm644 LICENSE "$work/$name/LICENSE"
 install -Dm644 examples/*.json -t "$work/$name/examples"
-tar -czf "$out/$name.tar.gz" -C "$work" "$name"
+tar_args=(--sort=name --owner=0 --group=0 --numeric-owner)
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+    tar_args+=(--mtime="@${SOURCE_DATE_EPOCH}")
+fi
+tar "${tar_args[@]}" -cf - -C "$work" "$name" | gzip -n > "$out/$name.tar.gz"
 
 deb="$work/debian/exordos-link"
 install -Dm755 "$binary" "$deb/usr/bin/exordos-link"
@@ -30,6 +34,7 @@ install -Dm644 README.md "$deb/usr/share/doc/exordos-link/README.md"
 install -Dm644 LICENSE "$deb/usr/share/doc/exordos-link/copyright"
 install -Dm644 examples/*.json -t "$deb/usr/share/doc/exordos-link/examples"
 
+installed_size=$(du -sk --apparent-size "$deb" | awk '{ print $1 }')
 mkdir "$deb/DEBIAN"
 cat > "$work/debian/control" <<'EOF'
 Source: exordos-link
@@ -39,18 +44,22 @@ Maintainer: Exordos <exordos@users.noreply.github.com>
 
 Package: exordos-link
 Architecture: any
-Description: SPIFFE-authenticated TCP proxy
+Description: SPIFFE-authenticated proxy
 EOF
-dependencies=$(cd "$work" && dpkg-shlibdeps -O -edebian/exordos-link/usr/bin/exordos-link)
-cat > "$deb/DEBIAN/control" <<EOF
-Package: exordos-link
-Version: $version
-Architecture: $arch
-Section: net
-Priority: optional
-Maintainer: Exordos <exordos@users.noreply.github.com>
-Depends: ${dependencies#shlibs:Depends=}
-Homepage: https://github.com/exordos/exordos_link
-Description: SPIFFE-authenticated TCP proxy for private service-to-service links
-EOF
+shlibs=$(cd "$work" && dpkg-shlibdeps -O -edebian/exordos-link/usr/bin/exordos-link)
+depends=$(awk -F= '$1 == "shlibs:Depends" { print substr($0, index($0, "=") + 1) }' <<< "$shlibs")
+{
+    printf 'Package: exordos-link\n'
+    printf 'Version: %s\n' "$version"
+    printf 'Architecture: %s\n' "$arch"
+    printf 'Section: net\n'
+    printf 'Priority: optional\n'
+    printf 'Maintainer: Exordos <exordos@users.noreply.github.com>\n'
+    printf 'Installed-Size: %s\n' "$installed_size"
+    if [[ -n $depends ]]; then
+        printf 'Depends: %s\n' "$depends"
+    fi
+    printf 'Homepage: https://github.com/exordos/exordos_link\n'
+    printf 'Description: SPIFFE-authenticated proxy for private service-to-service endpoints\n'
+} > "$deb/DEBIAN/control"
 dpkg-deb --root-owner-group --build "$deb" "$out/exordos-link_${version}_${arch}.deb"
