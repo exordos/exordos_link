@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::{MissedTickBehavior, sleep, timeout};
 use tokio_rustls::rustls::{self, ClientConfig, ServerConfig, pki_types::ServerName};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
@@ -204,6 +204,7 @@ impl FileConfig {
     }
 }
 
+#[derive(Clone)]
 enum Tls {
     Server(Arc<ServerConfig>, AccessLog),
     Client(Arc<ClientConfig>),
@@ -223,11 +224,20 @@ struct State {
     valid: AtomicBool,
     http_credentials: Option<Arc<tls::Credentials>>,
     allowed: Arc<BTreeSet<SpiffeId>>,
+    allowed_live: tls::AllowedPeers,
     generation: Option<[u8; 32]>,
     tcp_sessions: Option<Arc<CancellationToken>>,
 }
 
 type TcpSessions = HashMap<SocketAddr, Weak<CancellationToken>>;
+
+fn invalidates_inflight(current: &State, desired: &State) -> bool {
+    current.config.role != desired.config.role
+        || current.config.protocol != desired.config.protocol
+        || (current.config.role == Role::Inbound
+            && current.config.targets != desired.config.targets)
+        || !current.allowed.is_subset(&desired.allowed)
+}
 
 fn make_state(
     config: Config,
@@ -235,7 +245,15 @@ fn make_state(
     credentials: &Arc<tls::Credentials>,
     access_log: &AccessLog,
     tcp_sessions: &mut TcpSessions,
-) -> Result<State> {
+    previous: Option<&Arc<State>>,
+) -> Result<Arc<State>> {
+    let generation = credentials.generation();
+    if let Some(prev) = previous
+        && prev.config == config
+        && prev.generation == generation
+    {
+        return Ok(prev.clone());
+    }
     let allowed = Arc::new(
         config
             .peer_ids
@@ -243,21 +261,30 @@ fn make_state(
             .map(SpiffeId::new)
             .collect::<std::result::Result<BTreeSet<_>, _>>()?,
     );
-    let tls = match config.role {
-        Role::Inbound => {
-            let mut server = credentials.server(allowed.clone())?;
-            if !legacy {
-                server.alpn_protocols = vec![ENDPOINT_PROTOCOL.to_vec()];
+    let (tls, allowed_live) = if let Some(prev) = previous
+        && prev.config.role == config.role
+        && prev.generation == generation
+    {
+        (prev.tls.clone(), prev.allowed_live.clone())
+    } else {
+        let allowed_live = Arc::new(ArcSwap::from(allowed.clone()));
+        let tls = match config.role {
+            Role::Inbound => {
+                let mut server = credentials.server(allowed_live.clone())?;
+                if !legacy {
+                    server.alpn_protocols = vec![ENDPOINT_PROTOCOL.to_vec()];
+                }
+                Tls::Server(Arc::new(server), access_log.clone())
             }
-            Tls::Server(Arc::new(server), access_log.clone())
-        }
-        Role::Outbound => {
-            let mut client = credentials.client(allowed.clone())?;
-            if !legacy {
-                client.alpn_protocols = vec![ENDPOINT_PROTOCOL.to_vec()];
+            Role::Outbound => {
+                let mut client = credentials.client(allowed_live.clone())?;
+                if !legacy {
+                    client.alpn_protocols = vec![ENDPOINT_PROTOCOL.to_vec()];
+                }
+                Tls::Client(Arc::new(client))
             }
-            Tls::Client(Arc::new(client))
-        }
+        };
+        (tls, allowed_live)
     };
     let backends = config
         .targets
@@ -277,7 +304,7 @@ fn make_state(
         token
     });
     let http_credentials = (config.protocol == Some(Protocol::Http)).then(|| credentials.clone());
-    Ok(State {
+    Ok(Arc::new(State {
         config,
         legacy,
         tls,
@@ -286,9 +313,10 @@ fn make_state(
         valid: AtomicBool::new(true),
         http_credentials,
         allowed,
-        generation: credentials.generation(),
+        allowed_live,
+        generation,
         tcp_sessions,
-    })
+    }))
 }
 
 async fn dial(target: Target) -> io::Result<TcpStream> {
@@ -312,11 +340,11 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
     incoming.set_nodelay(true)?;
     let limit = Duration::from_millis(state.config.connect_timeout_ms);
     let size = state.config.buffer_bytes;
-    match &state.tls {
+    match state.tls.clone() {
         Tls::Server(config, access_log) => {
             let started = Instant::now();
             let mut encrypted =
-                timeout(limit, TlsAcceptor::from(config.clone()).accept(incoming)).await??;
+                timeout(limit, TlsAcceptor::from(config).accept(incoming)).await??;
             let peer_cert = encrypted
                 .get_ref()
                 .1
@@ -330,7 +358,7 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                 return Err("listener configuration changed before setup".into());
             }
             let caller = spiffe_id_from_der(peer_cert.as_ref())?;
-            if !state.allowed.contains(&caller) {
+            if !state.allowed_live.load().contains(&caller) {
                 return Err("peer SPIFFE ID is not authorized for this endpoint".into());
             }
             let target = state.backends[0].target;
@@ -346,12 +374,16 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                     http::peer_header(&credentials.id()?, &session.caller, peer_cert.as_ref())
                 })
                 .transpose()?;
+            let tcp_sessions = state.tcp_sessions.clone();
             let (status, relayed) = match timeout(limit, dial(target)).await {
                 Ok(Ok(mut local)) => {
                     if !state.valid.load(Ordering::Acquire) {
                         return Err("listener configuration changed before forwarding".into());
                     }
-                    if !state.legacy {
+                    let legacy = state.legacy;
+                    // Release listener state, TLS configs, and watchers before long-lived relay.
+                    drop(state);
+                    if !legacy {
                         timeout(limit, async {
                             encrypted.write_u8(UPSTREAM_READY).await?;
                             encrypted.flush().await
@@ -364,7 +396,7 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                     } else {
                         let copy =
                             copy_bidirectional_with_sizes(&mut encrypted, &mut local, size, size);
-                        if let Some(sessions) = &state.tcp_sessions {
+                        if let Some(sessions) = &tcp_sessions {
                             tokio::select! {
                                 biased;
                                 _ = sessions.cancelled() => Ok(None),
@@ -377,8 +409,14 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                     let status = if relayed.is_ok() { "ok" } else { "relay_error" };
                     (status, relayed)
                 }
-                Ok(Err(error)) => ("upstream_error", Err(error.into())),
-                Err(error) => ("upstream_error", Err(error.into())),
+                Ok(Err(error)) => {
+                    drop(state);
+                    ("upstream_error", Err(error.into()))
+                }
+                Err(error) => {
+                    drop(state);
+                    ("upstream_error", Err(error.into()))
+                }
             };
             access_log
                 .record(
@@ -394,7 +432,7 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
         }
         Tls::Client(config) => {
             let start = state.next.fetch_add(1, Ordering::Relaxed);
-            let connector = TlsConnector::from(config.clone());
+            let connector = TlsConnector::from(config);
             let server_name = ServerName::try_from("spiffe.invalid")?;
             let mut connected = None;
             let mut deferred = std::collections::VecDeque::new();
@@ -439,6 +477,7 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
             if !state.valid.load(Ordering::Acquire) {
                 return Err("listener configuration changed before forwarding".into());
             }
+            drop(state);
             copy_bidirectional_with_sizes(&mut incoming, &mut encrypted, size, size).await?;
         }
     }
@@ -549,6 +588,7 @@ fn listener_states(
     source: &tls::CredentialSource,
     access_log: &AccessLog,
     tcp_sessions: &mut TcpSessions,
+    existing: &HashMap<SocketAddr, Arc<State>>,
 ) -> Result<HashMap<SocketAddr, Arc<State>>> {
     if config.listeners.is_empty() {
         return Ok(HashMap::new());
@@ -560,8 +600,15 @@ fn listener_states(
         .into_iter()
         .map(|config| {
             let address = config.listen;
-            let state = make_state(config, legacy, &credentials, access_log, tcp_sessions)?;
-            Ok((address, Arc::new(state)))
+            let state = make_state(
+                config,
+                legacy,
+                &credentials,
+                access_log,
+                tcp_sessions,
+                existing.get(&address),
+            )?;
+            Ok((address, state))
         })
         .collect()
 }
@@ -578,15 +625,19 @@ async fn open_listeners(
     for (address, listener) in running.iter() {
         let desired = &wanted[address];
         let current = listener.state.load();
-        if current.config != desired.config || current.generation != desired.generation {
+        if !Arc::ptr_eq(&current, desired) {
+            desired.allowed_live.store(desired.allowed.clone());
             let previous = listener.state.swap(desired.clone());
-            previous.valid.store(false, Ordering::Release);
+            if invalidates_inflight(&previous, desired) {
+                previous.valid.store(false, Ordering::Release);
+            }
         }
     }
     for (&address, desired) in wanted {
         if running.contains_key(&address) {
             continue;
         }
+        desired.allowed_live.store(desired.allowed.clone());
         let Ok(mut descriptors) = sockets.clone().try_acquire_many_owned(3) else {
             access_log.diagnostic("listener waiting for available descriptors".into());
             break;
@@ -631,7 +682,14 @@ async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result
         .map_err(|_| "failed to set TLS crypto provider")?;
     let source = tls::CredentialSource::from_env().await?;
     let mut tcp_sessions = TcpSessions::new();
-    let mut wanted = listener_states(config, &source, &access_log, &mut tcp_sessions)?;
+    let empty_existing = HashMap::new();
+    let mut wanted = listener_states(
+        config,
+        &source,
+        &access_log,
+        &mut tcp_sessions,
+        &empty_existing,
+    )?;
     // The FD reserve covers the Workload API, probes and runtime descriptors.
     let descriptor_limit = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
     let descriptor_budget = descriptor_limit.saturating_sub(64);
@@ -657,6 +715,8 @@ async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result
     )
     .await;
     let mut retry = tokio::time::interval(Duration::from_secs(1));
+    retry.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    retry.reset();
     loop {
         tokio::select! {
             _ = retry.tick(), if running.len() != wanted.len() => {
@@ -672,7 +732,7 @@ async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result
                     if config.max_connections != capacity || config.legacy_listener != legacy_listener {
                         return Err("changing configuration format, legacy listener or capacity requires restart".into());
                     }
-                    listener_states(config, &source, &access_log, &mut tcp_sessions)
+                    listener_states(config, &source, &access_log, &mut tcp_sessions, &wanted)
                 });
                 match new {
                     Ok(new) => {
@@ -689,6 +749,7 @@ async fn run(path: PathBuf, config: FileConfig, access_log: AccessLog) -> Result
                         open_listeners(
                             &mut running, &wanted, &capacity_limit, &sockets, &probes, &access_log,
                         ).await;
+                        retry.reset();
                         let status = if running.len() == wanted.len() {
                             "configuration applied"
                         } else {

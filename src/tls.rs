@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::Result;
+use arc_swap::ArcSwap;
 use sha2::{Digest, Sha256};
 use spiffe::{SpiffeId, X509Source, cert::spiffe_id_from_der};
 use spiffe_rustls::{mtls_client, mtls_server};
@@ -72,6 +73,8 @@ impl CredentialSource {
     }
 }
 
+pub type AllowedPeers = Arc<ArcSwap<BTreeSet<SpiffeId>>>;
+
 pub struct Credentials(CredentialMaterial);
 
 enum CredentialMaterial {
@@ -94,20 +97,20 @@ impl Credentials {
         }
     }
 
-    pub fn server(&self, allowed: Arc<BTreeSet<SpiffeId>>) -> Result<ServerConfig> {
+    pub fn server(&self, allowed: AllowedPeers) -> Result<ServerConfig> {
         match &self.0 {
             CredentialMaterial::Pem(pem) => pem.server(allowed),
             CredentialMaterial::Workload(source) => Ok(mtls_server(source.clone())
-                .authorize(move |peer: &SpiffeId| allowed.contains(peer))
+                .authorize(move |peer: &SpiffeId| allowed.load().contains(peer))
                 .build()?),
         }
     }
 
-    pub fn client(&self, allowed: Arc<BTreeSet<SpiffeId>>) -> Result<ClientConfig> {
+    pub fn client(&self, allowed: AllowedPeers) -> Result<ClientConfig> {
         match &self.0 {
             CredentialMaterial::Pem(pem) => pem.client(allowed),
             CredentialMaterial::Workload(source) => Ok(mtls_client(source.clone())
-                .authorize(move |peer: &SpiffeId| allowed.contains(peer))
+                .authorize(move |peer: &SpiffeId| allowed.load().contains(peer))
                 .build()?),
         }
     }
@@ -158,7 +161,7 @@ impl PemCredentials {
         })
     }
 
-    fn server(&self, allowed: Arc<BTreeSet<SpiffeId>>) -> Result<ServerConfig> {
+    fn server(&self, allowed: AllowedPeers) -> Result<ServerConfig> {
         let inner = WebPkiClientVerifier::builder(self.roots.clone()).build()?;
         let verifier = Arc::new(ClientIdentity { inner, allowed });
         let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
@@ -169,7 +172,7 @@ impl PemCredentials {
         Ok(config)
     }
 
-    fn client(&self, allowed: Arc<BTreeSet<SpiffeId>>) -> Result<ClientConfig> {
+    fn client(&self, allowed: AllowedPeers) -> Result<ClientConfig> {
         let verifier = Arc::new(ServerIdentity {
             roots: self.roots.clone(),
             provider: CryptoProvider::get_default()
@@ -191,7 +194,7 @@ impl PemCredentials {
 struct ServerIdentity {
     roots: Arc<RootCertStore>,
     provider: Arc<CryptoProvider>,
-    allowed: Arc<BTreeSet<SpiffeId>>,
+    allowed: AllowedPeers,
 }
 
 impl ServerCertVerifier for ServerIdentity {
@@ -212,7 +215,7 @@ impl ServerCertVerifier for ServerIdentity {
         )?;
         let id = spiffe_id_from_der(certificate.as_ref())
             .map_err(|_| Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-        if !self.allowed.contains(&id) {
+        if !self.allowed.load().contains(&id) {
             return Err(Error::InvalidCertificate(
                 rustls::CertificateError::ApplicationVerificationFailure,
             ));
@@ -258,7 +261,7 @@ impl ServerCertVerifier for ServerIdentity {
 #[derive(Debug)]
 struct ClientIdentity {
     inner: Arc<dyn ClientCertVerifier>,
-    allowed: Arc<BTreeSet<SpiffeId>>,
+    allowed: AllowedPeers,
 }
 
 impl ClientCertVerifier for ClientIdentity {
@@ -285,7 +288,7 @@ impl ClientCertVerifier for ClientIdentity {
             .verify_client_cert(end_entity, intermediates, now)?;
         let id = spiffe_id_from_der(end_entity.as_ref())
             .map_err(|_| Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-        if !self.allowed.contains(&id) {
+        if !self.allowed.load().contains(&id) {
             return Err(Error::InvalidCertificate(
                 rustls::CertificateError::ApplicationVerificationFailure,
             ));
@@ -521,27 +524,26 @@ mod tests {
         let server_creds = PemCredentials::load(&server_pem).unwrap();
         let client_creds = PemCredentials::load(&client_pem).unwrap();
 
-        let allowed_server = Arc::new(BTreeSet::from([SpiffeId::new(
+        let allowed_server = Arc::new(ArcSwap::from_pointee(BTreeSet::from([SpiffeId::new(
             "spiffe://example.test/backend",
         )
-        .unwrap()]));
+        .unwrap()])));
         let client_cfg = Arc::new(client_creds.client(allowed_server).unwrap());
 
-        let denied_clients = Arc::new(BTreeSet::from([SpiffeId::new(
+        let allowed_clients = Arc::new(ArcSwap::from_pointee(BTreeSet::from([SpiffeId::new(
             "spiffe://example.test/other",
         )
-        .unwrap()]));
-        let server_cfg = Arc::new(server_creds.server(denied_clients).unwrap());
+        .unwrap()])));
+        let server_cfg = Arc::new(server_creds.server(allowed_clients.clone()).unwrap());
         assert!(
-            handshake(client_cfg.clone(), server_cfg).is_err(),
+            handshake(client_cfg.clone(), server_cfg.clone()).is_err(),
             "unauthorized client should fail during TLS handshake"
         );
 
-        let allowed_clients = Arc::new(BTreeSet::from([SpiffeId::new(
+        allowed_clients.store(Arc::new(BTreeSet::from([SpiffeId::new(
             "spiffe://example.test/client",
         )
-        .unwrap()]));
-        let server_cfg = Arc::new(server_creds.server(allowed_clients).unwrap());
+        .unwrap()])));
         handshake(client_cfg, server_cfg).unwrap();
     }
 }
