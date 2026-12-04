@@ -12,15 +12,20 @@ use hyper_util::server::conn::auto::Builder;
 use sha2::{Digest, Sha256};
 use spiffe::SpiffeId;
 use std::convert::Infallible;
+use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional_with_sizes};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional_with_sizes};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 const XFCC: &str = "x-forwarded-client-cert";
+const BACKEND_CLOSE_GRACE: Duration = Duration::from_secs(5);
 type Reply = Response<Either<Incoming, Empty<Bytes>>>;
 
 pub fn peer_header(proxy: &SpiffeId, caller: &SpiffeId, leaf: &[u8]) -> Result<HeaderValue> {
@@ -80,6 +85,13 @@ impl Body for RequestBody {
     }
 }
 
+fn is_protected_header(name: &HeaderName) -> bool {
+    matches!(
+        *name,
+        header::HOST | header::CONTENT_LENGTH | header::CONTENT_TYPE | header::CONTENT_ENCODING
+    )
+}
+
 fn normalize_hop_headers(
     headers: &mut HeaderMap,
     version: Version,
@@ -114,7 +126,9 @@ fn normalize_hop_headers(
             .get(header::TE)
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"trailers"));
     for name in tokens {
-        headers.remove(name);
+        if !is_protected_header(&name) {
+            headers.remove(name);
+        }
     }
     for name in [
         "connection",
@@ -250,12 +264,79 @@ fn empty_reply(status: StatusCode) -> Reply {
     response
 }
 
+struct CountingIo<T> {
+    inner: T,
+    received: Arc<AtomicU64>,
+    sent: Arc<AtomicU64>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for CountingIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let delta = (buf.filled().len() - before) as u64;
+            self.received.fetch_add(delta, Ordering::Relaxed);
+        }
+        poll
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = &poll {
+            self.sent.fetch_add(*written as u64, Ordering::Relaxed);
+        }
+        poll
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(written)) = &poll {
+            self.sent.fetch_add(*written as u64, Ordering::Relaxed);
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 pub async fn forward(
     downstream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     socket: TcpStream,
     xfcc: HeaderValue,
     buffer: usize,
 ) -> Result<Option<(u64, u64)>> {
+    let received = Arc::new(AtomicU64::new(0));
+    let sent = Arc::new(AtomicU64::new(0));
+    let downstream = CountingIo {
+        inner: downstream,
+        received: received.clone(),
+        sent: sent.clone(),
+    };
     let backend_closed = Arc::new(Notify::new());
     let session = Arc::new(HttpSession {
         backend: Mutex::new(Backend {
@@ -269,6 +350,7 @@ pub async fn forward(
     });
     let mut server = Builder::new(TokioExecutor::new());
     server.http1().timer(TokioTimer::new());
+    server.http2().timer(TokioTimer::new());
     let downstream = server.serve_connection_with_upgrades(
         TokioIo::new(downstream),
         service_fn({
@@ -298,21 +380,146 @@ pub async fn forward(
         result = &mut downstream => result?,
         _ = backend_closed.notified() => {
             downstream.as_mut().graceful_shutdown();
-            downstream.await?;
+            match timeout(BACKEND_CLOSE_GRACE, downstream).await {
+                Ok(result) => result?,
+                Err(_) => return Err("timed out closing downstream HTTP connection".into()),
+            }
         }
     }
     let upgrade = session.upgrade.lock().await.take();
     if let Some((downstream, upstream)) = upgrade {
         let (downstream, upstream) = tokio::try_join!(downstream, upstream)?;
-        return Ok(Some(
-            copy_bidirectional_with_sizes(
-                &mut TokioIo::new(downstream),
-                &mut TokioIo::new(upstream),
-                buffer,
-                buffer,
-            )
-            .await?,
-        ));
+        copy_bidirectional_with_sizes(
+            &mut TokioIo::new(downstream),
+            &mut TokioIo::new(upstream),
+            buffer,
+            buffer,
+        )
+        .await?;
     }
-    Ok(None)
+    Ok(Some((
+        received.load(Ordering::Relaxed),
+        sent.load(Ordering::Relaxed),
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn remove_peer_header_strips_aliases() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-forwarded-client-cert"),
+            HeaderValue::from_static("a"),
+        );
+        headers.insert(
+            HeaderName::from_static("x_forwarded_client_cert"),
+            HeaderValue::from_static("b"),
+        );
+        headers.insert(
+            HeaderName::from_static("x_forwarded-client_cert"),
+            HeaderValue::from_static("c"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-request-id"),
+            HeaderValue::from_static("keep"),
+        );
+        remove_peer_header(&mut headers);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(
+            headers.get("x-request-id"),
+            Some(&HeaderValue::from_static("keep"))
+        );
+    }
+
+    #[test]
+    fn normalize_hop_headers_protects_essential_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("example.test"));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        headers.insert(
+            HeaderName::from_static("x-hop-secret"),
+            HeaderValue::from_static("drop-me"),
+        );
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("Host, Content-Length, x-hop-secret, keep-alive"),
+        );
+        headers.insert(
+            HeaderName::from_static("keep-alive"),
+            HeaderValue::from_static("timeout=5"),
+        );
+
+        let upgrade = normalize_hop_headers(&mut headers, Version::HTTP_11, true).unwrap();
+        assert!(upgrade.is_none());
+        assert_eq!(
+            headers.get(header::HOST),
+            Some(&HeaderValue::from_static("example.test"))
+        );
+        assert_eq!(
+            headers.get(header::CONTENT_LENGTH),
+            Some(&HeaderValue::from_static("5"))
+        );
+        assert!(!headers.contains_key("x-hop-secret"));
+        assert!(!headers.contains_key("keep-alive"));
+        assert!(!headers.contains_key(header::CONNECTION));
+    }
+
+    #[test]
+    fn normalize_hop_headers_handles_trailers_and_rejects_bad_te() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::TE, HeaderValue::from_static("trailers"));
+        assert!(
+            normalize_hop_headers(&mut headers, Version::HTTP_2, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            headers.get(header::TE),
+            Some(&HeaderValue::from_static("trailers"))
+        );
+        assert!(!headers.contains_key(header::CONNECTION));
+
+        let mut bad = HeaderMap::new();
+        bad.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("gzip, chunked"),
+        );
+        assert!(normalize_hop_headers(&mut bad, Version::HTTP_11, true).is_err());
+    }
+
+    #[test]
+    fn peer_header_formats_xfcc() {
+        let proxy = SpiffeId::new("spiffe://example.test/backend").unwrap();
+        let caller = SpiffeId::new("spiffe://example.test/client").unwrap();
+        let header = peer_header(&proxy, &caller, b"leaf-der").unwrap();
+        let value = header.to_str().unwrap();
+        assert!(value.starts_with("By=spiffe://example.test/backend;Hash="));
+        assert!(value.ends_with(";URI=spiffe://example.test/client"));
+    }
+
+    #[tokio::test]
+    async fn counting_io_tracks_read_and_write_bytes() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let received = Arc::new(AtomicU64::new(0));
+        let sent = Arc::new(AtomicU64::new(0));
+        let mut counted = CountingIo {
+            inner: server,
+            received: received.clone(),
+            sent: sent.clone(),
+        };
+
+        client.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        counted.read_exact(&mut buf).await.unwrap();
+        counted.write_all(b"world!").await.unwrap();
+        let mut reply = [0u8; 6];
+        client.read_exact(&mut reply).await.unwrap();
+
+        assert_eq!(received.load(Ordering::Relaxed), 5);
+        assert_eq!(sent.load(Ordering::Relaxed), 6);
+    }
 }
