@@ -42,6 +42,7 @@ jobs:
           rustup show
           cargo fmt --all -- --check
           cargo clippy --locked --release --all-targets -- -D warnings
+          cargo test --locked
       - name: Build release binary
         run: cargo build --locked --release
       - name: Test mTLS
