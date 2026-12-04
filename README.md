@@ -1,10 +1,11 @@
 # Exordos Link
 
 Exordos Link is a Linux proxy for private service-to-service endpoints. It
-uses TLS 1.3 and X.509-SVIDs to authenticate both ends. Each listener has an
-exact allowlist of peer SPIFFE IDs. An outbound proxy selects a reachable
-replica and can retry another during connection setup. Once it starts relaying
-application bytes, the connection stays with that replica.
+uses TLS 1.3 (`TLS_AES_128_GCM_SHA256` with `X25519` key exchange) and
+X.509-SVIDs to authenticate both ends. Each listener has an exact allowlist of
+peer SPIFFE IDs. An outbound proxy selects a reachable replica and can retry
+another during connection setup. Once it starts relaying application bytes, the
+connection stays with that replica.
 
 ## Why Link for this data path
 
@@ -53,7 +54,9 @@ exordos-link --version
 
 For PEM credentials, provision a file with the workload certificate first,
 then the public CA bundle and private key. Set `EXORDOS_LINK_CREDENTIALS` to
-choose the file. With neither credential environment variable set, Link reads
+choose the file. Empty variables count as unset. The certificate may carry
+only the `clientAuth` extended key usage when the process runs only outbound
+listeners. With neither credential environment variable set, Link reads
 `/var/lib/exordos/link/identity.pem`. Replace the complete file atomically and
 send `SIGHUP` to refresh credentials on live listeners.
 
@@ -74,8 +77,12 @@ The receiving peer sees the Link workload identity for every local caller.
 Outbound listeners probe TCP reachability of each remote Link at startup and
 wait 60 seconds between probe rounds by default (250 ms for single-listener
 configurations). Set `health_interval_ms` on
-the outbound listener to change the interval. Link tries reachable replicas
-first and falls back to replicas that failed a probe if needed. A deployment
+the outbound listener to change the interval. A reload that changes targets or
+probe settings starts a new probe round immediately. Link tries reachable
+replicas first and falls back to replicas that failed a probe if needed. A
+failed TCP connect during connection setup marks that replica unreachable until
+a later probe or connect succeeds. TLS or readiness failures do not change
+reachability. A deployment
 that publishes only ready application replicas must supply its own membership, for
 example the current writable database leader. Open streams stay on the replica
 where they were established.
@@ -123,19 +130,26 @@ Publish a complete replacement JSON file with an atomic rename and send
 leaves the last applied configuration in use. An empty `peer_ids` list
 denies all peer IDs. An empty outbound `targets` list makes the route
 unavailable. These updates apply to new connections. Existing connections
-run until they close. Switching an application port to HTTP closes earlier
+run until they close. Removing a peer ID also rejects connections that are
+still in TLS setup. Switching an application port to HTTP closes earlier
 TCP sessions to that address. Link adds and removes listeners on reload
-and retries unavailable bind addresses. Restart Link to change the connection
-limit, switch between configuration formats, or change a single listener's
-address or role.
+and retries unavailable bind addresses once per second. Changing the role of
+a managed listener rebinds it. Restart Link to change the connection limit,
+switch between configuration formats, or change a single listener's address
+or role. Configuration files are limited to 1 MiB.
 
 The inbound access log records verified peer IDs and reports duration and
-byte counts when a session ends. A bounded queue and a dedicated writer
-batch output to stderr. A full queue makes affected sessions wait
-asynchronously and may drop listener diagnostics. `SIGTERM` and `SIGINT`
-stop the proxy and drain queued records. Set the process file descriptor
-limit to at least `2 × max_connections + 64` plus one descriptor per listener
-to make the full configured capacity available.
+byte counts when a session ends. For HTTP listeners the counts are bytes
+exchanged with the remote peer inside TLS. A bounded queue and a dedicated
+writer batch output to stderr. A full queue makes new inbound sessions wait
+before Link dials the application, and may drop listener diagnostics.
+Connections refused at the connection or descriptor limit are reported at
+most once every five seconds. Proxied sockets use TCP keepalive.
+
+`SIGTERM` and `SIGINT` close the listeners, end active sessions after at most
+250 ms, and wait up to two seconds for queued records to reach stderr. Set
+the process file descriptor limit to at least `2 × max_connections + 64` plus
+one descriptor per listener to make the full configured capacity available.
 
 ## Build and test
 
