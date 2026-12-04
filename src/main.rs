@@ -5,6 +5,7 @@ mod tls;
 
 use access_log::{AccessLog, Event, Session};
 use arc_swap::ArcSwap;
+use rustix::net::sockopt;
 use rustix::process::{Resource, getrlimit};
 use serde::Deserialize;
 use spiffe::{SpiffeId, cert::spiffe_id_from_der};
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional_with_sizes};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, sleep, timeout};
 use tokio_rustls::rustls::{self, ClientConfig, ServerConfig, pki_types::ServerName};
@@ -286,12 +287,23 @@ fn make_state(
         };
         (tls, allowed_live)
     };
+    let preserve_health = previous.filter(|prev| {
+        prev.config.role == Role::Outbound
+            && config.role == Role::Outbound
+            && prev.config.peer_ids == config.peer_ids
+            && prev.generation == generation
+    });
     let backends = config
         .targets
         .iter()
-        .map(|target| Backend {
-            target: *target,
-            healthy: AtomicBool::new(true),
+        .map(|target| {
+            let healthy = preserve_health
+                .and_then(|prev| prev.backends.iter().find(|b| b.target == *target))
+                .is_none_or(|b| b.healthy.load(Ordering::Relaxed));
+            Backend {
+                target: *target,
+                healthy: AtomicBool::new(healthy),
+            }
         })
         .collect();
     let tcp_sessions = (config.protocol == Some(Protocol::Tcp)).then(|| {
@@ -319,6 +331,15 @@ fn make_state(
     }))
 }
 
+fn configure_socket(socket: &TcpStream) -> io::Result<()> {
+    socket.set_nodelay(true)?;
+    let _ = sockopt::set_socket_keepalive(socket, true);
+    let _ = sockopt::set_tcp_keepidle(socket, Duration::from_secs(60));
+    let _ = sockopt::set_tcp_keepintvl(socket, Duration::from_secs(15));
+    let _ = sockopt::set_tcp_keepcnt(socket, 4);
+    Ok(())
+}
+
 async fn dial(target: Target) -> io::Result<TcpStream> {
     let socket = match target {
         Target::Address(address) => TcpStream::connect(address).await?,
@@ -332,12 +353,12 @@ async fn dial(target: Target) -> io::Result<TcpStream> {
             socket.connect(target.address).await?
         }
     };
-    socket.set_nodelay(true)?;
+    configure_socket(&socket)?;
     Ok(socket)
 }
 
 async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
-    incoming.set_nodelay(true)?;
+    configure_socket(&incoming)?;
     let limit = Duration::from_millis(state.config.connect_timeout_ms);
     let size = state.config.buffer_bytes;
     match state.tls.clone() {
@@ -449,8 +470,22 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                 })
                 .or_else(|| deferred.pop_front())
             {
+                let mut reached = false;
                 let connect = async {
-                    let socket = dial(backend.target).await?;
+                    // Only TCP reachability feeds back into backend health, matching the
+                    // probe. TLS and readiness failures can be caused by policy or the
+                    // remote application and must not exclude the replica until the next probe.
+                    let socket = match dial(backend.target).await {
+                        Ok(socket) => {
+                            reached = true;
+                            backend.healthy.store(true, Ordering::Relaxed);
+                            socket
+                        }
+                        Err(error) => {
+                            backend.healthy.store(false, Ordering::Relaxed);
+                            return Err(error);
+                        }
+                    };
                     let mut stream = connector.connect(server_name.clone(), socket).await?;
                     if !state.legacy
                         && (stream.get_ref().1.alpn_protocol() != Some(ENDPOINT_PROTOCOL)
@@ -463,9 +498,13 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
                     }
                     Ok::<_, io::Error>(stream)
                 };
-                if let Ok(Ok(stream)) = timeout(limit, connect).await {
-                    connected = Some(stream);
-                    break;
+                match timeout(limit, connect).await {
+                    Ok(Ok(stream)) => {
+                        connected = Some(stream);
+                        break;
+                    }
+                    Err(_) if !reached => backend.healthy.store(false, Ordering::Relaxed),
+                    _ => {}
                 }
             }
             let mut encrypted = connected.ok_or_else(|| {
@@ -484,30 +523,31 @@ async fn serve(mut incoming: TcpStream, state: Arc<State>) -> Result<()> {
     Ok(())
 }
 
-async fn health(state: Arc<ArcSwap<State>>, probes: Arc<Semaphore>) {
+async fn health(state: Arc<ArcSwap<State>>, probes: Arc<Semaphore>, wakeup: Arc<Notify>) {
     loop {
         let current = state.load_full();
-        if current.config.role == Role::Outbound {
-            let limit = Duration::from_millis(current.config.connect_timeout_ms);
-            let mut tasks = tokio::task::JoinSet::new();
-            for (index, backend) in current.backends.iter().enumerate() {
-                let current = current.clone();
-                let target = backend.target;
-                let probes = probes.clone();
-                tasks.spawn(async move {
-                    let _descriptor = probes
-                        .acquire_owned()
-                        .await
-                        .expect("probe semaphore is open");
-                    let healthy = matches!(timeout(limit, dial(target)).await, Ok(Ok(_)));
-                    current.backends[index]
-                        .healthy
-                        .store(healthy, Ordering::Relaxed);
-                });
-            }
-            while tasks.join_next().await.is_some() {}
+        let limit = Duration::from_millis(current.config.connect_timeout_ms);
+        let mut tasks = tokio::task::JoinSet::new();
+        for (index, backend) in current.backends.iter().enumerate() {
+            let current = current.clone();
+            let target = backend.target;
+            let probes = probes.clone();
+            tasks.spawn(async move {
+                let _descriptor = probes
+                    .acquire_owned()
+                    .await
+                    .expect("probe semaphore is open");
+                let healthy = matches!(timeout(limit, dial(target)).await, Ok(Ok(_)));
+                current.backends[index]
+                    .healthy
+                    .store(healthy, Ordering::Relaxed);
+            });
         }
-        sleep(Duration::from_millis(current.config.health_interval_ms)).await;
+        while tasks.join_next().await.is_some() {}
+        tokio::select! {
+            _ = sleep(Duration::from_millis(current.config.health_interval_ms)) => {}
+            _ = wakeup.notified() => {}
+        }
     }
 }
 
@@ -542,6 +582,7 @@ fn main() -> Result<()> {
 
 struct RunningListener {
     state: Arc<ArcSwap<State>>,
+    probe_wakeup: Option<Arc<Notify>>,
     task: JoinHandle<()>,
 }
 
@@ -621,7 +662,11 @@ async fn open_listeners(
     probes: &Arc<Semaphore>,
     access_log: &AccessLog,
 ) {
-    running.retain(|address, _| wanted.contains_key(address));
+    running.retain(|address, listener| {
+        wanted
+            .get(address)
+            .is_some_and(|desired| desired.config.role == listener.state.load().config.role)
+    });
     for (address, listener) in running.iter() {
         let desired = &wanted[address];
         let current = listener.state.load();
@@ -630,6 +675,13 @@ async fn open_listeners(
             let previous = listener.state.swap(desired.clone());
             if invalidates_inflight(&previous, desired) {
                 previous.valid.store(false, Ordering::Release);
+            }
+            if let Some(wakeup) = &listener.probe_wakeup
+                && (previous.config.targets != desired.config.targets
+                    || previous.config.health_interval_ms != desired.config.health_interval_ms
+                    || previous.config.connect_timeout_ms != desired.config.connect_timeout_ms)
+            {
+                wakeup.notify_one();
             }
         }
     }
@@ -653,20 +705,38 @@ async fn open_listeners(
         };
         let state = Arc::new(ArcSwap::from(desired.clone()));
         let accept_state = state.clone();
-        let health_state = state.clone();
         let limit = limit.clone();
         let sockets = sockets.clone();
-        let probes = probes.clone();
         let log = access_log.clone();
-        let task = tokio::spawn(async move {
-            let _descriptor = descriptor;
-            tokio::select! {
-                _ = accept(socket, accept_state, limit, sockets.clone(), log) => {}
-                _ = health(health_state, probes) => {}
-            }
-        });
+        let (probe_wakeup, task) = if desired.config.role == Role::Outbound {
+            let health_state = state.clone();
+            let probes = probes.clone();
+            let wakeup = Arc::new(Notify::new());
+            let health_wakeup = wakeup.clone();
+            let task = tokio::spawn(async move {
+                let _descriptor = descriptor;
+                tokio::select! {
+                    _ = accept(socket, accept_state, limit, sockets.clone(), log) => {}
+                    _ = health(health_state, probes, health_wakeup) => {}
+                }
+            });
+            (Some(wakeup), task)
+        } else {
+            let task = tokio::spawn(async move {
+                let _descriptor = descriptor;
+                accept(socket, accept_state, limit, sockets.clone(), log).await;
+            });
+            (None, task)
+        };
         access_log.diagnostic(format!("ready {:?} {address}", desired.config.role));
-        running.insert(address, RunningListener { state, task });
+        running.insert(
+            address,
+            RunningListener {
+                state,
+                probe_wakeup,
+                task,
+            },
+        );
     }
 }
 
