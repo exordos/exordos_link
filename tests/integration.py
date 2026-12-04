@@ -315,6 +315,8 @@ def check_http(stack, directory, binary, identities):
                     assert self.rfile.readline() == b"\r\n"
                 assert self.rfile.readline() == b"\r\n"
                 body = bytes(content)
+            elif self.path == "/host":
+                body = json.dumps(self.headers.get_all("Host") or []).encode()
             else:
                 values = self.headers.get_all("x-forwarded-client-cert") or []
                 values += self.headers.get_all("x_forwarded_client_cert") or []
@@ -424,6 +426,14 @@ def check_http(stack, directory, binary, identities):
                        headers={"Transfer-Encoding": "chunked"}, encode_chunked=True)
     assert connection.getresponse().read() == b"chunked-get"
 
+    connection.putrequest("GET", "/host", skip_host=True)
+    connection.putheader("Host", "app.test")
+    connection.putheader("Connection", "Host")
+    connection.endheaders()
+    response = connection.getresponse()
+    assert response.status == 200
+    assert json.loads(response.read()) == ["app.test"], "Connection token removed Host"
+
     connection.request("GET", "/", headers={"Connection": "Upgrade", "Upgrade": "h2c"})
     rejected = connection.getresponse()
     assert rejected.status == 400
@@ -445,7 +455,11 @@ def check_http(stack, directory, binary, identities):
     close_idle.set()
     assert connection.sock.recv(1) == b"", "Downstream kept the closed backend alive"
     connection.close()
+    logged = len(receiver[2].read_text())
     assert available(), "Fresh HTTP connection failed after backend closed"
+    wait_for("HTTP byte counts in access log", lambda: re.search(
+        r"^RESP: \S+ \[[^]]+\] TCP ok .* received=[1-9]\d* sent=[1-9]\d* ",
+        receiver[2].read_text()[logged:], re.MULTILINE) is not None)
     print("PASS: HTTP/1.1 XFCC, keepalive, upgrades and TCP-to-HTTP cutover")
 
 
